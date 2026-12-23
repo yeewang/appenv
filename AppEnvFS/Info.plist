@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleExecutable</key><string>AppEnvFS</string>
+<key>CFBundleIdentifier</key><string>im.bots.appenv.fs</string>
+<key>CFBundleName</key><string>AppEnvFS</string>
+<key>CFBundlePackageType</key><string>XPC!</string>
+<key>CFBundleShortVersionString</key><string>0.1.4</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>EXAppExtensionAttributes</key><dict>
+<key>EXExtensionPointIdentifier</key><string>com.apple.fskit.fsmodule</string>
+<key>FSCheckOptionSyntax</key><dict><key>shortOptions</key><string>nqy</string></dict>
+<key>FSFormatOptionSyntax</key><dict><key>shortOptions</key><string></string></dict>
+<key>FSMediaTypes</key><dict/>
+<key>FSPersonalities</key><dict><key>AppEnvFS</key><dict><key>FSName</key><string>AppEnvFS</string></dict></dict>
+<key>FSSupportsServerURLs</key><false/>
+<key>FSShortName</key><string>appenvfs</string>
+<key>FSActivateOptionSyntax</key><dict><key>shortOptions</key><string>o:</string></dict>
+<key>FSSupportsBlockResources</key><false/>
+<key>FSSupportsPathURLs</key><true/>
+<key>FSRequiresSecurityScopedPathURLResources</key><true/>
+<key>FSSupportsGenericURLResources</key><false/>
+</dict>
+</dict></plist>

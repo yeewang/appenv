@@ -6,8 +6,18 @@ import Darwin
     static let help = """
     AppEnv — independent native app profiles (macOS 14+)
 
+    appenv vm-install NEW_DIRECTORY /path/macOS.ipsw
+    appenv vm-run DIRECTORY
     appenv create NAME
     appenv list [--json]
+    appenv home NAME on|off
+    appenv snapshot NAME /path/Work.appenvfs
+    appenv probe /path/App.app
+    appenv add --env NAME --app generic --path /path/App.app
+    appenv sandbox NAME -- /absolute/command [ARG ...]
+    Generic apps use --app BUNDLE_ID for run/stop and may modify your real home.
+    Sandbox requires a stopped environment and locks the registry while running.
+    It limits direct writes to private Home. Other host files may be readable.
     appenv add --env NAME --app chrome|vscode|codex [--path /path/App.app]
     appenv run --env NAME --app chrome|vscode|codex [--allow-version-change]
     appenv stop NAME [--app chrome|vscode|codex] [--force]
@@ -28,6 +38,20 @@ import Darwin
     }
     @MainActor static func run(_ arguments: [String]) async throws {
         guard let command = arguments.first, !["help", "--help", "-h"].contains(command) else { print(help); return }
+        if command == "vm-install" || command == "vm-run" {
+            #if arch(arm64)
+            guard arguments.count == (command == "vm-install" ? 3 : 2) else { throw AppEnvError("See appenv --help for VM arguments.") }
+            let vm = VMCommand(directory: URL(fileURLWithPath: arguments[1]))
+            try await vm.run(restore: command == "vm-install" ? URL(fileURLWithPath: arguments[2]) : nil)
+            return
+            #else
+            throw AppEnvError("macOS guests require Apple silicon.")
+            #endif
+        }
+        if command == "sandbox" {
+            guard arguments.count >= 4, arguments[2] == "--" else { throw AppEnvError("Use sandbox NAME -- /absolute/command [ARG ...]") }
+            exit(try Store().restrictedCommand(arguments[1], arguments: Array(arguments.dropFirst(3))))
+        }
         var positional: [String] = [], options: [String: String] = [:], flags = Set<String>()
         let valueOptions: Set<String> = ["--env", "--app", "--path"]
         let boolOptions: Set<String> = ["--json", "--force", "--yes", "--allow-version-change"]
@@ -50,19 +74,43 @@ import Darwin
             guard let name = options["--env"] ?? ProcessInfo.processInfo.environment["APPENV"], !name.isEmpty else { throw AppEnvError("Specify --env NAME or set APPENV.") }
             return name
         }
+        let store = try Store()
         func adapter() throws -> Adapter {
-            guard let name = options["--app"], let adapter = Adapter.resolve(name) else { throw AppEnvError("Specify --app chrome, --app vscode, or --app codex.") }
+            if let key = options["--app"] {
+                if command == "add", key == "generic", let path = options["--path"] {
+                    return try store.probe(URL(fileURLWithPath: path))
+                }
+                if command == "run" || command == "stop" {
+                    let name = command == "stop" ? positional[0] : try env()
+                    if let binding = try store.environment(name).apps.first(where: { $0.adapter.bundleID == key }) {
+                        return binding.adapter
+                    }
+                }
+            }
+            guard let name = options["--app"], let adapter = Adapter.resolve(name) else { throw AppEnvError("Specify a built-in --app, a registered bundle ID, or add --app generic --path /path/App.app.") }
             return adapter
         }
         let allowed: [String: Set<String>] = [
-            "create": [], "list": ["--json"], "add": ["--env", "--app", "--path"],
+            "snapshot": [], "home": [], "probe": [], "create": [], "list": ["--json"], "add": ["--env", "--app", "--path"],
             "run": ["--env", "--app", "--allow-version-change"], "stop": ["--app", "--force"],
             "rename": [], "duplicate": [], "export": [], "delete": ["--yes"], "path": []
         ]
         guard let supported = allowed[command] else { throw AppEnvError("Unknown command: \(command)") }
         guard Set(options.keys).union(flags).isSubset(of: supported) else { throw AppEnvError("This command does not support the supplied options.") }
-        let store = try Store()
         switch command {
+        case "snapshot":
+            try require(2)
+            try store.snapshotHome(positional[0], to: URL(fileURLWithPath: positional[1]))
+            print("Created private HOME snapshot at " + positional[1])
+        case "home":
+            try require(2)
+            guard ["on", "off"].contains(positional[1]) else { throw AppEnvError("Use home NAME on|off") }
+            try store.setPrivateHome(positional[0], enabled: positional[1] == "on")
+            print("Private home: " + positional[1])
+        case "probe":
+            try require(1)
+            let candidate = try store.probe(URL(fileURLWithPath: positional[0]))
+            print(candidate.rawValue + (Adapter.allCases.contains(candidate) ? " (built-in)" : " (experimental, runtime profile unverified)"))
         case "create":
             try require(1); let result = try store.create(positional[0]); print("Created \(result.name) (\(result.id))")
         case "list":

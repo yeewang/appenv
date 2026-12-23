@@ -134,8 +134,53 @@ final class StoreTests: XCTestCase {
         let env = try store.environment("target")
         XCTAssertEqual(env.apps.count, 1)
         XCTAssertEqual(env.apps[0].adapter, .chrome)
+        XCTAssertNil(env.privateHome)
         XCTAssertNil(env.apps[0].instance)
         XCTAssertEqual(try store.addApplicationFiles("target", urls: [chrome]), 0)
+    }
+
+    func testSelectionDetectsBuiltInAndGenericAdapters() throws {
+        let vlc = URL(fileURLWithPath: "/Applications/VLC.app")
+        guard FileManager.default.fileExists(atPath: vlc.path), let chrome = Adapter.chrome.installedURL else {
+            throw XCTSkip("Requires signed VLC and Chrome installations.")
+        }
+        _ = try store.create("target")
+        XCTAssertThrowsError(try store.addApplicationFiles("target", urls: [vlc, root.appendingPathComponent("invalid.txt")]))
+        XCTAssertTrue(try store.environment("target").apps.isEmpty)
+        XCTAssertNil(try store.environment("target").privateHome)
+        XCTAssertEqual(try store.addApplicationFiles("target", urls: [chrome, vlc, vlc]), 2)
+        let env = try store.environment("target")
+        XCTAssertEqual(env.apps.map(\.adapter), [.chrome, .generic("org.videolan.vlc", "75GAHG3SZQ")])
+        XCTAssertEqual(env.privateHome, true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.directory(env.id).appendingPathComponent("Home/tmp").path))
+        XCTAssertEqual(try store.addApplicationFiles("target", urls: [vlc]), 0)
+    }
+
+    func testGenericAddEnablesPrivateHomeAndRollsBackOnSetupFailure() throws {
+        let vlc = URL(fileURLWithPath: "/Applications/VLC.app")
+        guard FileManager.default.fileExists(atPath: vlc.path) else { throw XCTSkip("Requires VLC.") }
+        let adapter = try store.probe(vlc)
+        _ = try store.create("target")
+        try store.setPrivateHome("target", enabled: false)
+        try store.add("target", adapter: adapter, url: vlc)
+        XCTAssertEqual(try Store(root: root).environment("target").privateHome, true)
+
+        let blocked = try store.create("blocked")
+        try Data().write(to: store.directory(blocked.id).appendingPathComponent("Home"))
+        XCTAssertThrowsError(try store.addApplicationFiles("blocked", urls: [vlc]))
+        let result = try store.environment("blocked")
+        XCTAssertTrue(result.apps.isEmpty)
+        XCTAssertNil(result.privateHome)
+    }
+
+    func testSelectionRejectsGenericPublisherChange() throws {
+        let vlc = URL(fileURLWithPath: "/Applications/VLC.app")
+        guard FileManager.default.fileExists(atPath: vlc.path) else { throw XCTSkip("Requires VLC.") }
+        let existing = AppBinding(adapter: .generic("org.videolan.vlc", "ABCDEFGHIJ"), path: "/previous/VLC.app")
+        let registry = Registry(environments: [Environment(name: "target", apps: [existing])])
+        try JSONEncoder().encode(registry).write(to: root.appendingPathComponent("registry.json"))
+        XCTAssertThrowsError(try store.addApplicationFiles("target", urls: [vlc]))
+        XCTAssertEqual(try store.environment("target").apps.map(\.adapter), [existing.adapter])
     }
 
     func testMixedApplicationDropDoesNotPartiallyAddApps() throws {
@@ -232,5 +277,76 @@ final class StoreTests: XCTestCase {
         try store.export("export", to: output)
         XCTAssertGreaterThan(try Data(contentsOf: output).count, 0)
         XCTAssertThrowsError(try store.export("export", to: output))
+    }
+}
+
+extension StoreTests {
+    func testHomeOptInAndCopies() throws {
+        let a = try store.create("A")
+        XCTAssertNil(a.privateHome)
+        try store.setPrivateHome("A", enabled: true)
+        let vars = try store.privateVariables(a.id)
+        XCTAssertEqual(vars.count, 7)
+        for path in vars.values {
+            XCTAssertTrue(path.hasPrefix(store.directory(a.id).path + "/Home"))
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int, 0o700)
+        }
+        let copy = try store.duplicate("A", name: "B")
+        XCTAssertEqual(copy.privateHome, true)
+        XCTAssertNotEqual(try store.privateVariables(copy.id)["HOME"], vars["HOME"])
+        try store.setPrivateHome("A", enabled: false)
+        XCTAssertEqual(try store.environment("A").privateHome, false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vars["HOME"]!))
+    }
+
+    func testHomeRefusesRedirectedDirectory() throws {
+        let env = try store.create("A")
+        try FileManager.default.createSymbolicLink(at: store.directory(env.id).appendingPathComponent("Home"), withDestinationURL: root)
+        XCTAssertThrowsError(try store.setPrivateHome("A", enabled: true))
+        XCTAssertNil(try store.environment("A").privateHome)
+    }
+
+    func testGenericAdapterIdentityAndCoding() throws {
+        let app = try Adapter.genericAdapter("org.example.Test", team: "ABCDEFGHIJ")
+        let data = store.appDirectory(UUID(), app)
+        let env = data.deletingLastPathComponent().deletingLastPathComponent()
+        XCTAssertTrue(store.matchesProfile(arguments: [], environment: ["HOME": env.path + "/Home", "APPENV_ID": env.lastPathComponent], adapter: app, data: data))
+        XCTAssertFalse(store.matchesProfile(arguments: [], environment: ["HOME": env.path + "/Home"], adapter: app, data: data))
+        XCTAssertThrowsError(try Adapter.genericAdapter("../escape", team: "ABCDEFGHIJ"))
+        XCTAssertThrowsError(try Adapter.genericAdapter(Adapter.codex.bundleID, team: "ABCDEFGHIJ"))
+        for candidate in Adapter.allCases + [app] {
+            let encoded = try JSONEncoder().encode(candidate)
+            XCTAssertEqual(try JSONDecoder().decode(Adapter.self, from: encoded), candidate)
+        }
+    }
+
+    func testRestrictedWriteScope() throws {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec") else { throw XCTSkip("Seatbelt unavailable") }
+        let env = try store.create("Test")
+        XCTAssertEqual(try store.restrictedCommand("Test", arguments: ["/usr/bin/touch", "allowed"]), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.directory(env.id).appendingPathComponent("Home/allowed").path))
+        XCTAssertNotEqual(try store.restrictedCommand("Test", arguments: ["/usr/bin/touch", "../blocked"]), 0)
+        XCTAssertNotEqual(try store.restrictedCommand("Test", arguments: ["/bin/test", "-r", root.appendingPathComponent("registry.json").path]), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.directory(env.id).appendingPathComponent("blocked").path))
+    }
+}
+
+extension StoreTests {
+    func testSnapshotRequiresExternalNewDestinationAndLeavesSourceIntact() throws {
+        let env = try store.create("Work")
+        let dest = root.deletingLastPathComponent().appendingPathComponent("\(UUID()).appenvfs")
+        defer { try? FileManager.default.removeItem(at: dest) }
+        XCTAssertThrowsError(try store.snapshotHome("Work", to: dest))
+        try store.setPrivateHome("Work", enabled: true)
+        let home = store.directory(env.id).appendingPathComponent("Home")
+        let source = home.appendingPathComponent("example")
+        try Data("source".utf8).write(to: source)
+        XCTAssertThrowsError(try store.snapshotHome("Work", to: home.appendingPathComponent("nested.appenvfs")))
+        try store.snapshotHome("Work", to: dest)
+        XCTAssertThrowsError(try store.snapshotHome("Work", to: dest))
+        let copy = dest.appendingPathComponent("Home/example")
+        XCTAssertEqual(try String(contentsOf: copy), "source")
+        try Data("modified".utf8).write(to: copy)
+        XCTAssertEqual(try String(contentsOf: source), "source")
     }
 }

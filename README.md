@@ -5,7 +5,10 @@ Run Google Chrome, Visual Studio Code, and Codex concurrently with separate prof
 
 ## Build and open
 
-Requires macOS 14 or later and Xcode command-line tools with Swift 5.10 or newer.
+AppEnv runs on macOS 14 or later. The default build includes FSKit and requires
+the macOS 27 SDK or newer. For a profile-only build with Swift 5.10 or newer,
+use `WITH_FSKIT=0 ./scripts/build.sh`. Both builds use the same AppEnv name,
+bundle identifier, and environment registry.
 
 ```sh
 ./scripts/build.sh
@@ -39,13 +42,17 @@ icon. Choose **Show AppEnv** from the menu bar to reopen the window and restore
 the Dock icon. **Quit AppEnv** exits the manager.
 
 1. Create an environment, such as Work or Personal.
-2. Add Chrome, VS Code, or Codex using **Add App → Browse for Apps…**. The file picker
+2. Choose apps using **Add App → Browse for Apps…**. The file picker
    supports multiple selections and **Shift-Command-G** to enter a path. You can
    also drag `.app` files from Finder into the app list or onto any environment
    in the sidebar. Targets highlight while you hover. Drag an existing app's icon
    onto another environment to add it there with a separate profile; this does
    not copy its profile data or move the installed application.
-   The Add App menu also offers shortcuts for standard installations.
+   Both paths detect the adapter for each app. Chrome, VS Code and Codex use
+   built-in adapters. Other compatible signed apps use the experimental generic
+   adapter. Adding one automatically enables **Private HOME** for the entire
+   environment. If it is off, stop running apps first. Failed additions leave
+   the selection and setting unchanged.
 3. Click Open. Switch environments and open the same app again to get a separate instance.
 4. Open again to focus the existing instance. Stop quits only the tracked instance.
 
@@ -91,7 +98,7 @@ Use `appenv --help` for rename, delete, force-stop, and version-change options.
 - PID, launch timestamp, executable path, bundle identity, and exact profile arguments
   identify managed processes and recover missing launch receipts.
 - App bundles remain unchanged; publisher code signatures are validated before launch.
-- Readiness requires a live registered application, matching profile arguments, and
+- Built-in adapter readiness requires a live registered application, matching profile arguments, and
   app-specific profile files. It does not attest to account authentication or network health.
 - VS Code and Codex use deterministic private symlinks in `/tmp/appenv-<uid>/` to keep
   Unix-domain socket paths below macOS's limit. Persistent files remain in the storage
@@ -140,13 +147,135 @@ services remain shared. Signing into the same cloud account can synchronize data
 across profiles. Documents opened by apps remain in their original locations.
 AppEnv does not promise independent Keychain credentials or independent app versions.
 
-Only the Chrome, VS Code, and Codex adapters are implemented. Other apps are rejected rather
-than presented as isolated. There is no VM backend, arbitrary-app support, per-instance
-network policy, import UI, automatic relaunch, or URL/file routing in this version.
-Those are later stages of the design. ZIP exports are backups for manual recovery;
+Chrome, VS Code and Codex have dedicated adapters. The generic adapter is
+experimental. Per-instance network policy, import UI, automatic relaunch and
+URL/file routing remain outside the scope of native profiles.
+ZIP exports are backups for manual recovery;
 they may contain signed-in sessions and should be kept private. Stop apps before
 copying/exporting profiles, and back up before permitting version changes. Force stop
 can lose unsaved work. Exported sessions may depend on the original user's Keychain.
+
+## Private directories and signed apps
+
+Adding a generic app enables **Private HOME** automatically, including from
+the CLI. You can disable it after stopping all apps. This preserves the directory
+on disk. Re-enable it before launching existing generic apps.
+
+```sh
+appenv probe /Applications/VLC.app
+appenv add --env Work --app generic --path /Applications/VLC.app
+appenv run --env Work --app org.videolan.vlc
+appenv stop Work --app org.videolan.vlc
+```
+
+All apps in one environment receive the same private `Home/` with `TMPDIR`
+and XDG config, cache, data, state and runtime paths. Built-in profile flags
+still apply. Duplicate, version backup and ZIP staging try Darwin `clonefile`
+for regular files and copy when cloning is unsupported or across volumes.
+Copies retain the private-home setting. Keep archives private.
+
+**Generic apps may change your real data.** On macOS 27.3 a Swift test process
+received the variables while `NSHomeDirectory()` and `NSTemporaryDirectory()`
+returned other paths. Preferences, Keychain and external files can remain shared.
+The generic adapter
+pins bundle ID and signing team, checks the signature, rejects App Sandbox and
+declared single-instance apps, and checks the launched process's HOME and
+environment ID. This verifies process identity only. Older AppEnv builds cannot
+decode generic bindings. Quit older managers before using a new registry.
+
+## Seatbelt experiment
+
+```sh
+appenv sandbox Work -- /bin/sh -c 'echo example > "$HOME/example"'
+```
+
+The command runs in the stopped environment's private Home with a small
+environment and the registry lock held. Use short foreground commands only.
+This test invokes the deprecated system `sandbox-exec` and fails if unavailable.
+It restricts direct file writes to Home and /dev/null and denies direct reads
+of other AppEnv storage. Network, most host reads, IPC and inherited descriptors
+remain available. Do not use this experiment for untrusted programs. Desktop
+launches do not use this policy.
+
+## Optional FSKit volume
+
+`appenv snapshot Work "$HOME/Work.appenvfs"` creates an independent writable
+copy of a stopped environment's private Home. Choose a new path outside AppEnv
+storage. The copy excludes the separate built-in `apps/` profiles. APFS supplies
+copy-on-write where supported. Changes to the volume stay in the snapshot.
+
+The default `dist/AppEnv.app` includes a macOS 26+ path-resource extension and a macOS 27+
+mount client. Deployment requires authorized signing for the FSKit module
+and mount client, applicable provisioning profiles and enabling the file
+system extension in System Settings. Ad hoc signatures are for build checks.
+Build with matching Developer ID profiles for the host (`im.bots.appenv`,
+FSKit Mounter) and extension (`im.bots.appenv.fs`, FSKit Module).
+
+```sh
+SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+HOST_PROFILE="$HOME/Downloads/AppEnv_Mounter_Developer_ID.provisionprofile" \
+FS_PROFILE="$HOME/Downloads/AppEnv_Module_Developer_ID.provisionprofile" \
+bash scripts/build.sh
+```
+
+Install and launch the signed app. Enable AppEnvFS in System Settings →
+General → Login Items & Extensions → File System Extensions. Choose
+Mount Snapshot in AppEnv or run the installed app's
+`Contents/MacOS/appenv-mount` with the absolute snapshot path. The launcher
+uses the signed host's `--mount` command. Eject the volume in Finder before
+moving the snapshot.
+
+This experimental volume handles regular files and directories on a
+case-insensitive backing store. It excludes links, special files and extended
+attributes. Use disposable copies only. It does not remap absolute paths in
+other processes. Run `bash scripts/FSKitMountSmoke.sh` on macOS 27+ with the
+installed extension enabled to verify deletion through a disposable mount and
+after remounting. Test basic operations without mounting on macOS 26+ with
+
+```sh
+swiftc -parse-as-library -target "$(uname -m)-apple-macos26.0" \
+  AppEnvFS/Volume.swift scripts/FSKitSmoke.swift -o .build/FSKitSmoke
+.build/FSKitSmoke
+```
+
+## macOS virtual machines
+
+On Apple silicon, open **Virtual Machines** from the AppEnv sidebar or menu bar.
+Use the signed app built by `scripts/build.sh`, which gives both the GUI and CLI
+the virtualization entitlement.
+
+1. Choose **New VM**, enter a name, and choose a storage location. The default
+   is `~/Virtual Machines/<name>.vm`. Creation reserves an empty folder.
+2. Choose **Install macOS → Download Latest from Apple**. AppEnv checks
+   which macOS release Apple supports on this Mac and shows the version,
+   build, and download size when available. Choose **Download & Install**
+   to fetch and verify the image and begin installation automatically.
+   You can cancel during the download. Keep AppEnv open during installation.
+   AppEnv removes the temporary IPSW after completion, cancellation, or error.
+   To use an existing image, choose **Install macOS → Choose Local IPSW**.
+   Allow space for the download and guest data. The sparse `Disk.img` can
+   grow to 64 GiB.
+3. Choose **Start** to boot the guest and complete macOS setup. **Show** brings
+   the guest window forward. **Stop** requests shutdown. If necessary, respond
+   to prompts inside the guest. Wait for **Stopped** before quitting AppEnv.
+
+**Open Existing** adds an AppEnv VM folder, including one created with the CLI.
+**Remove from List** forgets the path and preserves the files. If installation
+fails, retry in the empty folder. If the folder contains partial files, inspect
+it using **Show in Finder** and choose a fresh location.
+
+The equivalent CLI commands require a new directory for installation.
+
+```sh
+dist/bin/appenv vm-install "$HOME/Work.vm" /path/to/restore.ipsw
+dist/bin/appenv vm-run "$HOME/Work.vm"
+```
+
+The VM uses NAT networking, a virtual display and native keyboard and mouse
+devices. Closing the window requests guest shutdown. Finish setup and install
+apps inside the guest. VM directories are independent of the profile registry
+and its backup/delete commands. This backend presents the entire guest desktop.
+It does not integrate individual guest windows.
 
 ## Verification
 

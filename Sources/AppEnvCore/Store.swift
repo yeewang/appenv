@@ -76,6 +76,19 @@ public final class Store {
             return env
         }
     }
+    public func setPrivateHome(_ selector: String, enabled: Bool) throws {
+        try transaction { registry in
+            let i = try index(registry, selector)
+            try setPrivateHome(&registry.environments[i], enabled: enabled)
+        }
+    }
+    private func setPrivateHome(_ environment: inout Environment, enabled: Bool) throws {
+        if enabled && environment.privateHome == true { return }
+        guard !environment.isRunning else { throw AppEnvError("Stop all apps in this environment before changing Private HOME.") }
+        try ensureStopped(environment)
+        if enabled { _ = try privateVariables(environment.id) }
+        environment.privateHome = enabled
+    }
     public func rename(_ selector: String, to name: String) throws {
         try transaction { registry in
             let i = try index(registry, selector)
@@ -87,45 +100,53 @@ public final class Store {
         _ = try validateApplication(adapter, path)
         try transaction { registry in
             let i = try index(registry, selector)
-            if let j = registry.environments[i].apps.firstIndex(where: { $0.adapter == adapter }) {
+            if let j = try bindingIndex(adapter, in: registry.environments[i]) {
                 guard registry.environments[i].apps[j].instance == nil else { throw AppEnvError("Stop this app before changing its location.") }
                 registry.environments[i].apps[j].path = path.path
             } else {
                 registry.environments[i].apps.append(AppBinding(adapter: adapter, path: path.path))
             }
+            if case .generic = adapter { try setPrivateHome(&registry.environments[i], enabled: true) }
         }
     }
-    /// Validate the entire drop before changing any bindings. Dropping an existing
-    /// binding is a no-op, including when that app is already running.
+    private func bindingIndex(_ adapter: Adapter, in environment: Environment) throws -> Int? {
+        guard let index = environment.apps.firstIndex(where: {
+            $0.adapter.bundleID.caseInsensitiveCompare(adapter.bundleID) == .orderedSame
+        }) else { return nil }
+        guard environment.apps[index].adapter == adapter else {
+            throw AppEnvError("Publisher or bundle identity changed for \(adapter.bundleID).")
+        }
+        return index
+    }
+
+    /// Validate the entire selection before changing any bindings.
     @discardableResult public func addApplicationFiles(_ selector: String, urls: [URL]) throws -> Int {
-        guard !urls.isEmpty else { throw AppEnvError("Drop an application from Finder.") }
-        var bindings: [AppBinding] = []
-        for url in urls {
-            guard url.isFileURL, url.pathExtension.lowercased() == "app",
-                  let bundle = Bundle(url: url) else {
-                throw AppEnvError("Drop .app applications from Finder, not documents or web links.")
+        guard !urls.isEmpty else { throw AppEnvError("Choose or drop an application.") }
+        let bindings = try urls.map { url in
+            do {
+                return AppBinding(adapter: try probe(url), path: url.standardizedFileURL.path)
+            } catch {
+                throw AppEnvError("\(url.lastPathComponent) — \(error.localizedDescription) No apps were added.")
             }
-            guard let adapter = Adapter.allCases.first(where: { $0.bundleID == bundle.bundleIdentifier }) else {
-                throw AppEnvError("\(url.lastPathComponent) is not supported yet. AppEnv currently supports \(Adapter.supportedNames). No apps from this drop were added.")
-            }
-            _ = try validateApplication(adapter, url)
-            bindings.append(AppBinding(adapter: adapter, path: url.standardizedFileURL.path))
         }
         return try transaction { registry in
             let i = try index(registry, selector)
             var count = 0
+            var needsPrivateHome = false
             for binding in bindings {
-                if let j = registry.environments[i].apps.firstIndex(where: { $0.adapter == binding.adapter }) {
+                if let j = try bindingIndex(binding.adapter, in: registry.environments[i]) {
                     if registry.environments[i].apps[j].path == binding.path { continue }
                     guard registry.environments[i].apps[j].instance == nil else {
-                        throw AppEnvError("Stop \(binding.adapter.name) before changing its location. No apps from this drop were added.")
+                        throw AppEnvError("Stop \(binding.adapter.name) before changing its location. No apps were added.")
                     }
                     registry.environments[i].apps[j].path = binding.path
                 } else {
                     registry.environments[i].apps.append(binding)
                 }
+                if case .generic = binding.adapter { needsPrivateHome = true }
                 count += 1
             }
+            if needsPrivateHome { try setPrivateHome(&registry.environments[i], enabled: true) }
             return count
         }
     }
@@ -133,7 +154,8 @@ public final class Store {
         try transaction { registry in
             let source = registry.environments[try index(registry, selector)]
             try ensureStopped(source)
-            let copy = Environment(name: try validateName(name, registry), apps: source.apps)
+            var copy = Environment(name: try validateName(name, registry), apps: source.apps)
+            copy.privateHome = source.privateHome
             do { try copyProfile(from: directory(source.id), to: directory(copy.id)) }
             catch { try? fm.removeItem(at: directory(copy.id)); throw error }
             registry.environments.append(copy)
@@ -149,6 +171,38 @@ public final class Store {
             registry.environments.remove(at: i)
         }
     }
+    // A private HOME writer must finish before the environment is copied or removed.
+    func withStoppedEnvironment<T>(_ selector: String, _ action: (Environment) throws -> T) throws -> T {
+        let fd = try lock(); defer { unlock(fd) }
+        var registry = try read(); reconcile(&registry)
+        let env = registry.environments[try index(registry, selector)]
+        try ensureStopped(env)
+        return try action(env)
+    }
+
+    public func snapshotHome(_ selector: String, to destination: URL) throws {
+        let fd = try lock(); defer { unlock(fd) }
+        var registry = try read(); reconcile(&registry)
+        let env = registry.environments[try index(registry, selector)]
+        try ensureStopped(env)
+        guard env.privateHome == true else { throw AppEnvError("Enable private HOME before creating a volume.") }
+        _ = try privateVariables(env.id)
+        let parent = destination.deletingLastPathComponent()
+        var relation = FileManager.URLRelationship.other
+        try fm.getRelationship(&relation, ofDirectoryAt: root, toItemAt: parent.resolvingSymlinksInPath())
+        guard destination.pathExtension == "appenvfs", relation == .other,
+              mkdir(destination.path, 0o700) == 0 else {
+            throw AppEnvError("Choose a new .appenvfs directory outside AppEnv storage.")
+        }
+        do {
+            try copyProfile(from: directory(env.id).appendingPathComponent("Home"), to: destination.appendingPathComponent("Home"))
+            try Data(UUID().uuidString.utf8).write(to: destination.appendingPathComponent("VolumeID"))
+        } catch {
+            try? fm.removeItem(at: destination)
+            throw error
+        }
+    }
+
     public func export(_ selector: String, to destination: URL) throws {
         let fd = try lock(); defer { unlock(fd) }
         var registry = try read(); reconcile(&registry)
@@ -181,7 +235,14 @@ public final class Store {
             for child in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
                 try copyProfile(from: child, to: destination.appendingPathComponent(child.lastPathComponent))
             }
-        case .typeRegular, .typeSymbolicLink:
+        case .typeRegular:
+            if clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) != 0 {
+                guard errno == ENOTSUP || errno == EXDEV || errno == ENOSYS else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                try fm.copyItem(at: source, to: destination)
+            }
+        case .typeSymbolicLink:
             try fm.copyItem(at: source, to: destination)
         case .typeSocket, .typeUnknown, .typeCharacterSpecial, .typeBlockSpecial:
             break
@@ -250,7 +311,8 @@ public final class Store {
                 if binding.instance == nil {
                     let data = appDirectory(registry.environments[i].id, binding.adapter)
                     if let app = applications.first(where: {
-                        $0.bundleIdentifier == binding.adapter.bundleID && matchesProfile($0.processIdentifier, binding.adapter, data)
+                        if case .generic = binding.adapter, $0.bundleURL?.path != binding.path { return false }
+                        return $0.bundleIdentifier == binding.adapter.bundleID && matchesProfile($0.processIdentifier, binding.adapter, data)
                     }), let date = app.launchDate, let path = app.executableURL?.path {
                         registry.environments[i].apps[j].instance = Instance(pid: app.processIdentifier, launchedAt: date, executablePath: path)
                     }
@@ -264,6 +326,11 @@ public final class Store {
     }
     func matchesProfile(arguments args: [String], environment: [String: String], adapter: Adapter, data: URL) -> Bool {
         let launchData = launchDirectory(adapter, data)
+        if case .generic = adapter {
+            let directory = data.deletingLastPathComponent().deletingLastPathComponent()
+            return environment["APPENV_ID"] == directory.lastPathComponent &&
+                environment["HOME"] == directory.appendingPathComponent("Home").path
+        }
         let expected = adapter.arguments(data: launchData)
         if adapter == .codex {
             return args.contains(expected[0]) && adapter.environment(data: launchData).allSatisfy { environment[$0.key] == $0.value }
@@ -274,7 +341,7 @@ public final class Store {
     }
     private var aliasRoot: URL { URL(fileURLWithPath: "/tmp/appenv-\(getuid())") }
     func launchDirectory(_ adapter: Adapter, _ data: URL) -> URL {
-        guard adapter == .vscode || adapter == .codex else { return data }
+        guard adapter == .codex || adapter == .vscode else { return data }
         let digest = SHA256.hash(data: Data(data.path.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
         return aliasRoot.appendingPathComponent(digest)
     }
@@ -322,14 +389,33 @@ public final class Store {
             let entry = String(decoding: bytes[start..<offset], as: UTF8.self)
             if let separator = entry.firstIndex(of: "=") {
                 let key = String(entry[..<separator])
-                // Retain only the two profile identity variables, never authentication values.
-                if key == "CODEX_HOME" || key == "CODEX_ELECTRON_USER_DATA_PATH" {
+                // Retain only profile identity variables, never authentication values.
+                if key == "APPENV_ID" || key == "HOME" || key == "CODEX_HOME" || key == "CODEX_ELECTRON_USER_DATA_PATH" {
                     environment[key] = String(entry[entry.index(after: separator)...])
                 }
             }
             offset += 1
         }
         return (result, environment)
+    }
+    public func probe(_ url: URL) throws -> Adapter {
+        guard url.isFileURL, url.pathExtension.lowercased() == "app", let id = Bundle(url: url)?.bundleIdentifier else {
+            throw AppEnvError("Choose an application bundle.")
+        }
+        if let known = Adapter.allCases.first(where: { $0.bundleID == id }) {
+            _ = try validateApplication(known, url)
+            return known
+        }
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String else {
+            throw AppEnvError("The app needs a verified publisher.")
+        }
+        let adapter = try Adapter.genericAdapter(id, team: team)
+        _ = try validateApplication(adapter, url)
+        return adapter
     }
     private func validateApplication(_ adapter: Adapter, _ url: URL) throws -> String {
         guard let bundle = Bundle(url: url), bundle.bundleIdentifier == adapter.bundleID else {
@@ -338,6 +424,17 @@ public final class Store {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else {
             throw AppEnvError("Cannot read the application's code signature.")
+        }
+        if case .generic(let id, let team) = adapter {
+            _ = try Adapter.genericAdapter(id, team: team)
+            var info: CFDictionary?
+            guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+                  let fields = info as? [String: Any], bundle.executableURL != nil else { throw AppEnvError("Cannot inspect the application.") }
+            let entitlements = fields[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+            guard entitlements?["com.apple.security.app-sandbox"] as? Bool != true,
+                  bundle.object(forInfoDictionaryKey: "LSMultipleInstancesProhibited") as? Bool != true else {
+                throw AppEnvError("App Sandbox or a single-instance requirement prevents generic profile use.")
+            }
         }
         var requirement: SecRequirement?
         let rule = "anchor apple generic and identifier \"\(adapter.bundleID)\" and certificate leaf[subject.OU] = \"\(adapter.teamID)\""
@@ -360,7 +457,8 @@ public final class Store {
         while registry.environments.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
             name = "\(prefix) \(suffix)"; suffix += 1
         }
-        let backup = Environment(name: try validateName(name, registry), apps: source.apps)
+        var backup = Environment(name: try validateName(name, registry), apps: source.apps)
+        backup.privateHome = source.privateHome
         do {
             try copyProfile(from: directory(source.id), to: directory(backup.id))
             registry.environments.append(backup)
@@ -385,6 +483,9 @@ public final class Store {
             app.activate(options: []); return instance
         }
         if adapter == .codex { try await stopCodexHelpers([binding], environmentID: registry.environments[i].id, force: false) }
+        if case .generic = adapter, registry.environments[i].privateHome != true {
+            throw AppEnvError("Enable private HOME before trying a generic app. Shared preferences and credentials remain possible.")
+        }
         let url = URL(fileURLWithPath: binding.path)
         let version = try validateApplication(adapter, url)
         if let previous = binding.lastVersion, previous != version {
@@ -421,10 +522,18 @@ public final class Store {
             "APPENV_ID": registry.environments[i].id.uuidString,
             "APPENV_NAME": registry.environments[i].name
         ]
+        if registry.environments[i].privateHome == true {
+            configuration.environment.merge(try privateVariables(registry.environments[i].id)) { _, value in value }
+        }
         configuration.environment.merge(adapter.environment(data: launchData)) { _, isolated in isolated }
         let app = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         guard let launchedAt = app.launchDate, let executable = app.executableURL else {
             throw AppEnvError("The application did not provide a trackable instance.")
+        }
+        if case .generic = adapter {
+            guard app.bundleIdentifier == adapter.bundleID, app.bundleURL?.standardizedFileURL.path == url.standardizedFileURL.path, matchesProfile(app.processIdentifier, adapter, data) else {
+                throw AppEnvError("The app did not accept the requested profile. No ownership claimed.")
+            }
         }
         let instance = Instance(pid: app.processIdentifier, launchedAt: launchedAt, executablePath: executable.path)
         // Persist immediately so closing AppEnv during readiness checks does not lose ownership.

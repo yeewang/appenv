@@ -6,19 +6,45 @@ public struct AppEnvError: LocalizedError {
     public var errorDescription: String? { message }
 }
 
-public enum Adapter: String, Codable, CaseIterable, Identifiable {
+public enum Adapter: Codable, Hashable, Identifiable {
     case chrome, vscode, codex
+    case generic(String, String)
+    public static let allCases: [Adapter] = [.chrome, .vscode, .codex]
+    public var rawValue: String {
+        switch self {
+        case .chrome: return "chrome"
+        case .vscode: return "vscode"
+        case .codex: return "codex"
+        case let .generic(id, team): return "generic:\(id):\(team)"
+        }
+    }
     public var id: String { rawValue }
+    public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        if let known = Self.allCases.first(where: { $0.rawValue == value }) { self = known; return }
+        let parts = value.components(separatedBy: ":")
+        guard parts.count == 3, parts[0] == "generic" else { throw AppEnvError("Unknown adapter.") }
+        self = try Self.genericAdapter(parts[1], team: parts[2])
+    }
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+    static func genericAdapter(_ id: String, team: String) throws -> Adapter {
+        guard id.range(of: #"^[A-Za-z0-9][A-Za-z0-9.-]*\z"#, options: .regularExpression) != nil,
+              team.range(of: #"^[A-Z0-9]{10}\z"#, options: .regularExpression) != nil,
+              resolve(id) == nil else { throw AppEnvError("Invalid or reserved application identity.") }
+        return .generic(id, team)
+    }
     public var name: String {
-        switch self { case .chrome: return "Google Chrome"; case .vscode: return "Visual Studio Code"; case .codex: return "Codex" }
+        switch self { case .chrome: return "Google Chrome"; case .vscode: return "Visual Studio Code"; case .codex: return "Codex"; case let .generic(id, _): return id }
     }
     public var bundleID: String {
-        switch self { case .chrome: return "com.google.Chrome"; case .vscode: return "com.microsoft.VSCode"; case .codex: return "com.openai.codex" }
+        switch self { case .chrome: return "com.google.Chrome"; case .vscode: return "com.microsoft.VSCode"; case .codex: return "com.openai.codex"; case let .generic(id, _): return id }
     }
     public var teamID: String {
-        switch self { case .chrome: return "EQHXZ8M8AV"; case .vscode: return "UBF8T346G9"; case .codex: return "2DC432GLL2" }
+        switch self { case .chrome: return "EQHXZ8M8AV"; case .vscode: return "UBF8T346G9"; case .codex: return "2DC432GLL2"; case let .generic(_, team): return team }
     }
-    public static var supportedNames: String { allCases.map(\.name).joined(separator: ", ") }
     public var defaultURL: URL { URL(fileURLWithPath: "/Applications/\(name).app") }
     public var installedURL: URL? {
         let names = self == .codex ? ["Codex", "ChatGPT"] : [name]
@@ -36,6 +62,7 @@ public enum Adapter: String, Codable, CaseIterable, Identifiable {
         case .vscode:
             return ["--user-data-dir", data.appendingPathComponent("user-data").path,
                     "--extensions-dir", data.appendingPathComponent("extensions").path, "--new-window"]
+        case .generic: return []
         case .codex:
             return ["--user-data-dir=\(data.appendingPathComponent("user-data").path)"]
         }
@@ -49,6 +76,7 @@ public enum Adapter: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .chrome: return [data.appendingPathComponent("profile/Local State")]
         case .vscode: return [data.appendingPathComponent("user-data/User")]
+        case .generic: return []
         case .codex: return [data.appendingPathComponent("user-data/Local State"), data.appendingPathComponent("codex-home/.codex-global-state.json")]
         }
     }
@@ -74,6 +102,7 @@ public struct Environment: Codable, Identifiable {
     public var name: String
     public var createdAt: Date
     public var apps: [AppBinding]
+    public var privateHome: Bool?
     public init(name: String, apps: [AppBinding] = []) {
         id = UUID(); self.name = name; createdAt = Date(); self.apps = apps
     }

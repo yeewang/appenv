@@ -69,6 +69,27 @@ import UniformTypeIdentifiers
         }
         perform("Added \(adapter.name)") { try store?.add(environment.id.uuidString, adapter: adapter, url: url) }
     }
+    func mountSnapshot() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Mount"
+        panel.message = "Choose an AppEnv snapshot folder (.appenvfs)."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        busy = true
+        status = "Mounting snapshot…"
+        Task {
+            defer { busy = false }
+            do {
+                let point = try await AppEnvEntry.mountSnapshot(url)
+                status = "Mounted at " + point.path
+                NSWorkspace.shared.open(point)
+            } catch {
+                self.error = error.localizedDescription
+                status = "Mount failed"
+            }
+        }
+    }
     func export(_ environment: AppEnvCore.Environment) {
         guard let store else { return }
         let panel = NSSavePanel(); panel.allowedContentTypes = [.zip]; panel.nameFieldStringValue = "AppEnv-Backup.zip"
@@ -91,7 +112,7 @@ import UniformTypeIdentifiers
         panel.canChooseDirectories = false
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.prompt = "Add to \(environment.name)"
-        panel.message = "Choose Chrome, VS Code, or Codex (also named ChatGPT in newer builds). You can also press ⇧⌘G to enter an application path."
+        panel.message = "Adding a generic app enables Private HOME for all apps in this environment. Some apps may still access your existing data."
         guard panel.runModal() == .OK else { return }
         addFiles(panel.urls, to: environment)
     }
@@ -160,6 +181,19 @@ private struct AppDropTarget: ViewModifier {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        #if arch(arm64)
+        if !VMLibrary.shared.sessions.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Virtual machines are active"
+            alert.informativeText = "Finish installing macOS and shut down running VMs before quitting AppEnv."
+            alert.runModal()
+            return .terminateCancel
+        }
+        #endif
+        return .terminateNow
+    }
+
     func track(_ window: NSWindow) {
         guard mainWindow !== window else { return }
         NotificationCenter.default.removeObserver(self)
@@ -210,7 +244,7 @@ private struct ShowAppEnvButton: View {
     }
 }
 
-@main struct AppEnvApp: App {
+struct AppEnvApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = Model()
     var body: some Scene {
@@ -218,6 +252,8 @@ private struct ShowAppEnvButton: View {
             MainView(model: model).background(MainWindowTracker(delegate: appDelegate))
         }
             .defaultSize(width: 940, height: 620)
+        Window("Virtual Machines", id: "vms") { VMManager() }
+            .defaultSize(width: 780, height: 460)
         MenuBarExtra("AppEnv", systemImage: "square.stack.3d.up") {
             ForEach(model.environments) { env in
                 Menu(env.name) {
@@ -229,6 +265,7 @@ private struct ShowAppEnvButton: View {
             }
             Divider()
             ShowAppEnvButton(model: model)
+            OpenVMsButton()
             Button("Quit AppEnv") { NSApp.terminate(nil) }
         }
     }
@@ -266,6 +303,7 @@ struct MainView: View {
                 }
             }
                 Divider()
+                OpenVMsButton().buttonStyle(.plain).padding(.top, 14)
                 Button { name = ""; editor = .create } label: { Label("New Environment", systemImage: "plus") }
                     .buttonStyle(.borderedProminent).padding()
             }
@@ -348,6 +386,9 @@ struct MainView: View {
                         Button("Rename…") { name = env.name; editor = .rename }
                         Button("Duplicate…") { name = "\(env.name) Copy"; editor = .duplicate }.disabled(env.isRunning)
                         Button("Export…") { model.export(env) }.disabled(env.isRunning)
+                        if #available(macOS 27, *) {
+                            Button("Mount Snapshot…") { model.mountSnapshot() }
+                        }
                         Button("Show Data in Finder") { if let store = model.store { NSWorkspace.shared.open(store.directory(env.id)) } }
                         Divider()
                         Button("Delete…", role: .destructive) { confirmDelete = true }.disabled(env.isRunning)
@@ -358,6 +399,28 @@ struct MainView: View {
                     Text("Profiles separate supported app data. Your macOS account, Keychain, permissions, and network remain shared. Cloud sync can reconnect data across profiles.")
                         .font(.callout).foregroundStyle(.secondary)
                 }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                HStack {
+                    Toggle("Private HOME, temporary and XDG directories (experimental)", isOn: Binding(
+                        get: { env.privateHome == true },
+                        set: { enabled in
+                            model.perform("Updated home directories") {
+                                try model.store?.setPrivateHome(env.id.uuidString, enabled: enabled)
+                            }
+                        })).disabled(env.isRunning)
+                    Spacer()
+                    if let home = model.store?.directory(env.id).appendingPathComponent("Home") {
+                        let type = try? FileManager.default.attributesOfItem(atPath: home.path)[.type] as? FileAttributeType
+                        Button("Show Private HOME in Finder") {
+                            if !NSWorkspace.shared.open(home) { model.error = "Could not open Private HOME in Finder." }
+                        }
+                        .fixedSize()
+                        .disabled(type != .typeDirectory)
+                    }
+                }
+                if env.privateHome == true {
+                    Text("Apps using macOS directory APIs may still read and write your real home and temporary folders.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     Text("Applications").font(.title3.bold()); Spacer()
                     if env.isRunning || env.apps.contains(where: { $0.adapter == .codex }) { Button("Stop All") { model.stop(env) } }
@@ -375,7 +438,7 @@ struct MainView: View {
                     VStack(spacing: 12) {
                         Image(systemName: "app.dashed").font(.system(size: 38)).foregroundStyle(.secondary)
                         Text("Add your first app").font(.headline)
-                        Text("Supports Chrome, VS Code, and Codex.").foregroundStyle(.secondary)
+                        Text("Browse or drop signed apps to detect their adapters automatically.").foregroundStyle(.secondary)
                         Button("Browse for Apps…") { model.browseApps(env) }
                         HStack { ForEach(Adapter.allCases) { adapter in Button("Add \(adapter.name)") { model.add(adapter, environment: env) } } }
                     }.frame(maxWidth: .infinity).padding(.vertical, 38)
@@ -384,9 +447,13 @@ struct MainView: View {
                     HStack(spacing: 14) {
                         Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable().frame(width: 48, height: 48)
                             .onDrag { NSItemProvider(object: URL(fileURLWithPath: app.path) as NSURL) }
-                            .help("Drag to another environment to add this app with a separate profile")
+                            .help("Drag to add this app to another environment")
                         VStack(alignment: .leading, spacing: 5) {
                             Text(app.adapter.name).font(.headline)
+                            if case .generic = app.adapter {
+                                Text(env.privateHome == true ? "Generic · may access your existing data" : "Generic · enable Private HOME before opening")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
                             if app.adapter == .codex { Text("Separate local state · sign in within this environment").font(.caption).foregroundStyle(.secondary) }
                             Text(app.instance.map { "Running · PID \($0.pid)" } ?? "Stopped").font(.caption).foregroundStyle(app.instance == nil ? Color.secondary : Color.green)
                             if let version = app.lastVersion { Text("Last used version \(version)").font(.caption2).foregroundStyle(.secondary) }

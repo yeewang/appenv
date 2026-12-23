@@ -1,0 +1,44 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:appenv}",
+            "name": "Debug AppEnvDesktop",
+            "target": "AppEnvDesktop",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug AppEnvDesktop"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:appenv}",
+            "name": "Release AppEnvDesktop",
+            "target": "AppEnvDesktop",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release AppEnvDesktop"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:appenv}",
+            "name": "Debug appenv",
+            "target": "appenv",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug appenv"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:appenv}",
+            "name": "Release appenv",
+            "target": "appenv",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release appenv"
+        }
+    ]
+}
